@@ -1,0 +1,9 @@
+# Compiled binary
+line-ctl
+
+# macOS
+.DS_Store
+
+# Swift / editor artifacts
+.build/
+*.swp
