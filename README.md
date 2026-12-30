@@ -31,7 +31,19 @@ All subcommands (except `dump-ax` and `--help`) emit JSON on stdout and JSON err
 ./line-ctl send-message "Hello" --to "<chat>" --expect-title "<substr>"
 ./line-ctl scroll list down --amount 6
 ./line-ctl scroll chat up --amount 6
+./line-ctl daemon
+./line-ctl daemon-status
+./line-ctl daemon-stop
 ```
+
+## Daemon Mode (Lower Latency)
+
+Running `./line-ctl daemon` starts a persistent local process listening only on a user-only Unix domain socket (`~/.cache/line-mac-ctl/line-ctl.sock`, permissions `0600` — no network ports).
+
+- Caches LINE's `CGWindowID` and `SCContentFilter` in memory only (automatically invalidated if LINE closes/reopens).
+- Keeps ScreenCaptureKit and Apple's Vision framework warm across commands.
+- Regular CLI commands automatically detect and route through the running daemon, falling back to direct execution if it isn't running.
+- `read-chat` uses a single Vision OCR pass over the right pane and partitions header/messages/composer by vertical position.
 
 ## Safety Notes
 

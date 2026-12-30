@@ -3,6 +3,7 @@ import ApplicationServices
 import ScreenCaptureKit
 import Vision
 import CoreGraphics
+import Darwin
 
 // MARK: - Models
 
@@ -105,6 +106,25 @@ struct ScrollOutput: Codable {
     let amount: Int
 }
 
+struct DaemonRequest: Codable {
+    let args: [String]
+}
+
+struct DaemonResponse: Codable {
+    let ok: Bool
+    let stdout: String
+    let stderr: String
+    let exitCode: Int32
+}
+
+struct DaemonStatusOutput: Codable {
+    let running: Bool
+    let socketPath: String
+    let cachedPid: Int32?
+    let cachedWindowID: UInt32?
+    let uptimeMs: Double?
+}
+
 struct ErrorOutput: Codable {
     let error: String
 }
@@ -120,27 +140,68 @@ enum CtlError: Error, LocalizedError {
 
 // MARK: - Output Helpers
 
-func printJSON<T: Encodable>(_ value: T) {
+func encodeJSON<T: Encodable>(_ value: T) throws -> String {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-    if let data = try? encoder.encode(value), let str = String(data: data, encoding: .utf8) {
-        print(str)
-    } else {
-        fputs("{\"error\":\"Failed to encode JSON output\"}\n", stderr)
+    let data = try encoder.encode(value)
+    guard let str = String(data: data, encoding: .utf8) else {
+        throw CtlError.message("Failed to encode JSON output")
+    }
+    return str
+}
+
+func encodeErrorJSON(_ message: String) -> String {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    if let data = try? encoder.encode(ErrorOutput(error: message)),
+       let str = String(data: data, encoding: .utf8) {
+        return str
+    }
+    return "{\"error\":\"\(message)\"}"
+}
+
+func printJSON<T: Encodable>(_ value: T) {
+    do {
+        print(try encodeJSON(value))
+    } catch {
+        fputs("\(encodeErrorJSON(error.localizedDescription))\n", stderr)
         exit(1)
     }
 }
 
 func fail(_ message: String) -> Never {
-    let encoder = JSONEncoder()
-    encoder.outputFormatting = [.sortedKeys]
-    if let data = try? encoder.encode(ErrorOutput(error: message)),
-       let str = String(data: data, encoding: .utf8) {
-        fputs("\(str)\n", stderr)
-    } else {
-        fputs("Error: \(message)\n", stderr)
-    }
+    fputs("\(encodeErrorJSON(message))\n", stderr)
     exit(1)
+}
+
+// MARK: - Local In-Memory Cache & Socket Config
+
+let daemonSocketDir = (NSHomeDirectory() as NSString).appendingPathComponent(".cache/line-mac-ctl")
+let daemonSocketPath = (daemonSocketDir as NSString).appendingPathComponent("line-ctl.sock")
+
+final class WindowCache {
+    static let shared = WindowCache()
+    var cachedPid: Int32?
+    var cachedWindowID: CGWindowID?
+    var cachedSCWindow: SCWindow?
+    var cachedFilter: SCContentFilter?
+    var daemonStartedAt: Double?
+
+    func clear() {
+        cachedPid = nil
+        cachedWindowID = nil
+        cachedSCWindow = nil
+        cachedFilter = nil
+    }
+
+    func liveBounds(for windowID: CGWindowID) -> CGRect? {
+        guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]],
+              let info = list.first,
+              let boundsDict = info[kCGWindowBounds as String] as? NSDictionary else {
+            return nil
+        }
+        return CGRect(dictionaryRepresentation: boundsDict)
+    }
 }
 
 // MARK: - AX Helpers
@@ -416,55 +477,122 @@ func findMainSCWindow(pid: Int32, expectedTitle: String, expectedFrame: CGRect) 
     }
 }
 
+func captureWithSC(filter: SCContentFilter, frame: CGRect) async throws -> CGImage {
+    let config = SCStreamConfiguration()
+    config.width = max(1, Int((frame.width * 2).rounded()))
+    config.height = max(1, Int((frame.height * 2).rounded()))
+    config.scalesToFit = true
+    config.showsCursor = false
+    config.ignoreShadowsSingleWindow = true
+    return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+}
+
 func captureLineWindow(layout: LineLayout, restoreFocus: Bool = true) async throws -> (image: CGImage, scFrame: CGRect, layout: LineLayout) {
     guard CGPreflightScreenCaptureAccess() else {
         throw CtlError.message("Screen Recording permission is not granted. Enable your terminal or host app in System Settings > Privacy & Security > Screen & System Audio Recording.")
     }
 
     let pid = layout.app.processIdentifier
+    let cache = WindowCache.shared
+
+    func isShrunk(_ rect: CGRect, relativeTo f: CGRect) -> Bool {
+        rect.width < f.width * 0.85 || rect.height < f.height * 0.85
+    }
+
+    // Fast path: reuse cached SCContentFilter when window ID is still valid & full-size.
+    if cache.cachedPid == pid,
+       let wid = cache.cachedWindowID,
+       let filter = cache.cachedFilter,
+       let liveFrame = cache.liveBounds(for: wid),
+       !isShrunk(liveFrame, relativeTo: layout.windowFrame) {
+        do {
+            let img = try await captureWithSC(filter: filter, frame: liveFrame)
+            return (img, liveFrame, layout)
+        } catch {
+            cache.clear()
+        }
+    }
+
+    // Resolve SCWindow (using cached window ID after Stage Manager wake if possible).
     let expectedTitle = stringAttr(layout.windowEl, kAXTitleAttribute) ?? "LINE"
-    guard var scWindow = try await findMainSCWindow(pid: pid, expectedTitle: expectedTitle, expectedFrame: layout.windowFrame) else {
-        throw CtlError.message("No capturable LINE window found via ScreenCaptureKit.")
+    var scWindow: SCWindow
+    if cache.cachedPid == pid, let cached = cache.cachedSCWindow {
+        scWindow = cached
+    } else {
+        guard let found = try await findMainSCWindow(pid: pid, expectedTitle: expectedTitle, expectedFrame: layout.windowFrame) else {
+            throw CtlError.message("No capturable LINE window found via ScreenCaptureKit.")
+        }
+        scWindow = found
+        cache.cachedPid = pid
+        cache.cachedWindowID = found.windowID
+        cache.cachedSCWindow = found
+        cache.cachedFilter = SCContentFilter(desktopIndependentWindow: found)
     }
 
     var activeLayout = layout
     var previousApp: NSRunningApplication? = nil
+    var captureFrame = cache.liveBounds(for: scWindow.windowID) ?? scWindow.frame
 
-    func isShrunk(_ w: SCWindow, relativeTo f: CGRect) -> Bool {
-        w.frame.width < f.width * 0.85 || w.frame.height < f.height * 0.85
-    }
-
-    if isShrunk(scWindow, relativeTo: layout.windowFrame) {
+    if isShrunk(captureFrame, relativeTo: layout.windowFrame) {
         previousApp = NSWorkspace.shared.frontmostApplication
         layout.app.activate()
-        for _ in 0..<12 {
-            sleepMs(120)
-            if let refreshed = try await findMainSCWindow(pid: pid, expectedTitle: expectedTitle, expectedFrame: layout.windowFrame) {
+        var lastStable: CGRect? = nil
+        for _ in 0..<20 {
+            sleepMs(60)
+            if let live = cache.liveBounds(for: scWindow.windowID) {
+                captureFrame = live
+                if !isShrunk(live, relativeTo: layout.windowFrame) {
+                    if let prev = lastStable,
+                       abs(live.minX - prev.minX) <= 2,
+                       abs(live.minY - prev.minY) <= 2,
+                       abs(live.width - prev.width) <= 2,
+                       abs(live.height - prev.height) <= 2 {
+                        activeLayout = (try? inspectLayout()) ?? layout
+                        break
+                    }
+                    lastStable = live
+                }
+            } else if let refreshed = try await findMainSCWindow(pid: pid, expectedTitle: expectedTitle, expectedFrame: layout.windowFrame) {
                 scWindow = refreshed
-                activeLayout = (try? inspectLayout()) ?? layout
-                if !isShrunk(refreshed, relativeTo: activeLayout.windowFrame) {
+                cache.cachedPid = pid
+                cache.cachedWindowID = refreshed.windowID
+                cache.cachedSCWindow = refreshed
+                cache.cachedFilter = SCContentFilter(desktopIndependentWindow: refreshed)
+                captureFrame = refreshed.frame
+                if !isShrunk(captureFrame, relativeTo: layout.windowFrame) {
+                    activeLayout = (try? inspectLayout()) ?? layout
                     break
                 }
             }
         }
     }
 
-    let config = SCStreamConfiguration()
-    config.width = max(1, Int((scWindow.frame.width * 2).rounded()))
-    config.height = max(1, Int((scWindow.frame.height * 2).rounded()))
-    config.scalesToFit = true
-    config.showsCursor = false
-    config.ignoreShadowsSingleWindow = true
+    let filter = cache.cachedFilter ?? SCContentFilter(desktopIndependentWindow: scWindow)
+    let image: CGImage
+    do {
+        image = try await captureWithSC(filter: filter, frame: captureFrame)
+    } catch {
+        // One clean retry after invalidating cache.
+        cache.clear()
+        guard let fresh = try await findMainSCWindow(pid: pid, expectedTitle: expectedTitle, expectedFrame: activeLayout.windowFrame) else {
+            throw error
+        }
+        let freshFilter = SCContentFilter(desktopIndependentWindow: fresh)
+        cache.cachedPid = pid
+        cache.cachedWindowID = fresh.windowID
+        cache.cachedSCWindow = fresh
+        cache.cachedFilter = freshFilter
+        captureFrame = fresh.frame
+        image = try await captureWithSC(filter: freshFilter, frame: captureFrame)
+    }
 
-    let filter = SCContentFilter(desktopIndependentWindow: scWindow)
-    let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     activeLayout = (try? inspectLayout()) ?? activeLayout
 
     if restoreFocus, let prev = previousApp, prev.processIdentifier != pid {
         prev.activate()
     }
 
-    return (image, scWindow.frame, activeLayout)
+    return (image, captureFrame, activeLayout)
 }
 
 // MARK: - Apple Vision OCR (on-device)
@@ -688,9 +816,14 @@ func readChatState(layout: LineLayout) async throws -> ReadChatOutput {
     let composerRect = updatedLayout.composerFrame ?? CGRect(x: pane.minX, y: pane.maxY - composerH, width: pane.width, height: composerH)
     let messagesRect = updatedLayout.msgListFrame ?? CGRect(x: pane.minX, y: headerRect.maxY, width: pane.width, height: max(0, composerRect.minY - headerRect.maxY))
 
-    let headerItems = try ocrRegion(windowImage: img, windowFrame: scFrame, screenRect: headerRect)
-    let msgItems = try ocrRegion(windowImage: img, windowFrame: scFrame, screenRect: messagesRect)
-    let composerItems = try ocrRegion(windowImage: img, windowFrame: scFrame, screenRect: composerRect)
+    // Single OCR pass over the full right pane, partitioned into header / messages / composer by Y.
+    let paneItems = try ocrRegion(windowImage: img, windowFrame: scFrame, screenRect: pane)
+    let headerItems = paneItems.filter { ($0.y + $0.h / 2.0) <= Double(headerRect.maxY) }
+    let composerItems = paneItems.filter { ($0.y + $0.h / 2.0) >= Double(composerRect.minY) }
+    let msgItems = paneItems.filter {
+        let cy = $0.y + $0.h / 2.0
+        return cy >= Double(messagesRect.minY) && cy <= Double(messagesRect.maxY)
+    }
 
     let messages: [MessageItem] = msgItems.map { item in
         let relStartX = (item.x - Double(pane.minX)) / Double(pane.width)
@@ -900,7 +1033,377 @@ func usageText() -> String {
       open-chat <query> | --index <N>
       send-message <text> [--to <chat>] [--expect-title <substr>] [--dry-run]
       scroll <list|chat> <up|down> [--amount N]
+      daemon
+      daemon-status
+      daemon-stop
     """
+}
+
+// MARK: - Command Dispatch & Unix Domain Socket Daemon
+
+func executeCommand(args: [String], runningInDaemon: Bool) async throws -> String {
+    guard let cmd = args.first else {
+        throw CtlError.message(usageText())
+    }
+    let rest = Array(args.dropFirst())
+
+    switch cmd {
+    case "status":
+        let trusted = AXIsProcessTrusted()
+        let screenOK = CGPreflightScreenCaptureAccess()
+        guard let app = findLineApp() else {
+            return try encodeJSON(StatusOutput(
+                accessibilityTrusted: trusted,
+                screenRecordingGranted: screenOK,
+                lineRunning: false,
+                pid: nil,
+                active: nil,
+                windowFrame: nil,
+                searchFieldFrame: nil,
+                chatListFrame: nil,
+                visibleRowCount: nil,
+                splitterFrame: nil,
+                rightPaneFrame: nil
+            ))
+        }
+        if !trusted {
+            return try encodeJSON(StatusOutput(
+                accessibilityTrusted: false,
+                screenRecordingGranted: screenOK,
+                lineRunning: true,
+                pid: app.processIdentifier,
+                active: app.isActive,
+                windowFrame: nil,
+                searchFieldFrame: nil,
+                chatListFrame: nil,
+                visibleRowCount: nil,
+                splitterFrame: nil,
+                rightPaneFrame: nil
+            ))
+        }
+        let layout = try inspectLayout(requireTrusted: true)
+        return try encodeJSON(StatusOutput(
+            accessibilityTrusted: true,
+            screenRecordingGranted: screenOK,
+            lineRunning: true,
+            pid: layout.app.processIdentifier,
+            active: layout.app.isActive,
+            windowFrame: RectDict(layout.windowFrame),
+            searchFieldFrame: layout.searchFieldFrame.map(RectDict.init),
+            chatListFrame: layout.chatListFrame.map(RectDict.init),
+            visibleRowCount: layout.visibleRows.count,
+            splitterFrame: layout.splitterFrame.map(RectDict.init),
+            rightPaneFrame: layout.rightPaneFrame.map(RectDict.init)
+        ))
+
+    case "dump-ax":
+        let layout = try inspectLayout()
+        var lines: [String] = []
+        var budget = 200
+        func captureTree(_ element: AXUIElement, depth: Int = 0) {
+            if depth > 6 || budget <= 0 { return }
+            budget -= 1
+            let role = stringAttr(element, kAXRoleAttribute) ?? "?"
+            let subrole = stringAttr(element, kAXSubroleAttribute)
+            let title = stringAttr(element, kAXTitleAttribute)
+            let desc = stringAttr(element, kAXDescriptionAttribute)
+            let val = stringAttr(element, kAXValueAttribute)
+            let frame = getFrame(element)
+            var parts = [role]
+            if let sr = subrole { parts.append("(\(sr))") }
+            if let t = title { parts.append("title=\"\(t.prefix(60))\"") }
+            if let d = desc { parts.append("desc=\"\(d.prefix(60))\"") }
+            if let v = val {
+                parts.append("val=\"\(v.replacingOccurrences(of: "\n", with: "\\n").prefix(80))\"")
+            }
+            if let f = frame {
+                parts.append("frame=(\(Int(f.minX)),\(Int(f.minY)),\(Int(f.width))x\(Int(f.height)))")
+            }
+            let indent = String(repeating: "  ", count: depth)
+            lines.append("\(indent)- \(parts.joined(separator: " "))")
+            for child in childrenOf(element) {
+                if budget <= 0 {
+                    lines.append("\(indent)  ... (truncated)")
+                    break
+                }
+                captureTree(child, depth: depth + 1)
+            }
+        }
+        captureTree(layout.windowEl)
+        return lines.joined(separator: "\n")
+
+    case "list-chats":
+        let layout = try inspectLayout()
+        let chats = try await extractChatList(layout: layout)
+        return try encodeJSON(ListChatsOutput(count: chats.count, chats: chats))
+
+    case "read-chat":
+        let layout = try inspectLayout()
+        let state = try await readChatState(layout: layout)
+        return try encodeJSON(state)
+
+    case "open-chat":
+        var index: Int?
+        var queryParts: [String] = []
+        var i = 0
+        while i < rest.count {
+            if rest[i] == "--index" {
+                guard i + 1 < rest.count, let parsed = Int(rest[i + 1]) else {
+                    throw CtlError.message("--index requires an integer value.")
+                }
+                index = parsed
+                i += 2
+            } else {
+                queryParts.append(rest[i])
+                i += 1
+            }
+        }
+        let query = queryParts.isEmpty ? nil : queryParts.joined(separator: " ")
+        let out = try await openChat(query: query, index: index)
+        return try encodeJSON(out)
+
+    case "send-message":
+        var toChat: String?
+        var expectTitle: String?
+        var dryRun = false
+        var textParts: [String] = []
+        var i = 0
+        while i < rest.count {
+            switch rest[i] {
+            case "--to":
+                guard i + 1 < rest.count else { throw CtlError.message("--to requires a value.") }
+                toChat = rest[i + 1]
+                i += 2
+            case "--expect-title":
+                guard i + 1 < rest.count else { throw CtlError.message("--expect-title requires a value.") }
+                expectTitle = rest[i + 1]
+                i += 2
+            case "--dry-run":
+                dryRun = true
+                i += 1
+            default:
+                textParts.append(rest[i])
+                i += 1
+            }
+        }
+        let text = textParts.joined(separator: " ")
+        guard !text.isEmpty else {
+            throw CtlError.message("send-message requires message text.")
+        }
+        let out = try await sendMessage(text: text, toChat: toChat, expectTitle: expectTitle, dryRun: dryRun)
+        return try encodeJSON(out)
+
+    case "scroll":
+        guard rest.count >= 2 else {
+            throw CtlError.message("Usage: line-ctl scroll <list|chat> <up|down> [--amount N]")
+        }
+        let target = rest[0]
+        let direction = rest[1]
+        var amount = 6
+        var i = 2
+        while i < rest.count {
+            if rest[i] == "--amount" {
+                guard i + 1 < rest.count, let parsed = Int(rest[i + 1]), parsed > 0 else {
+                    throw CtlError.message("--amount requires a positive integer.")
+                }
+                amount = parsed
+                i += 2
+            } else {
+                throw CtlError.message("Unknown option for scroll: \(rest[i])")
+            }
+        }
+        let layout = try inspectLayout()
+        let rect: CGRect
+        switch target {
+        case "list":
+            guard let r = layout.chatListFrame else { throw CtlError.message("Chat list frame not found.") }
+            rect = r
+        case "chat":
+            guard let r = layout.rightPaneFrame else { throw CtlError.message("Right pane frame not found.") }
+            rect = r
+        default:
+            throw CtlError.message("Scroll target must be 'list' or 'chat'.")
+        }
+        let sign: Int32
+        switch direction {
+        case "up": sign = 1
+        case "down": sign = -1
+        default: throw CtlError.message("Scroll direction must be 'up' or 'down'.")
+        }
+        activateLine(layout.app)
+        scrollWheel(at: CGPoint(x: rect.midX, y: rect.midY), deltaY: sign * Int32(amount))
+        return try encodeJSON(ScrollOutput(scrolled: true, target: target, direction: direction, amount: amount))
+
+    case "daemon-status":
+        if runningInDaemon {
+            let uptime = WindowCache.shared.daemonStartedAt.map { ((CFAbsoluteTimeGetCurrent() * 1000) - $0).rounded() }
+            return try encodeJSON(DaemonStatusOutput(
+                running: true,
+                socketPath: daemonSocketPath,
+                cachedPid: WindowCache.shared.cachedPid,
+                cachedWindowID: WindowCache.shared.cachedWindowID,
+                uptimeMs: uptime
+            ))
+        } else {
+            return try encodeJSON(DaemonStatusOutput(
+                running: false,
+                socketPath: daemonSocketPath,
+                cachedPid: nil,
+                cachedWindowID: nil,
+                uptimeMs: nil
+            ))
+        }
+
+    case "-h", "--help", "help":
+        return usageText()
+
+    default:
+        throw CtlError.message("Unknown subcommand '\(cmd)'.\n\(usageText())")
+    }
+}
+
+func makeUnixSockAddr(_ path: String) -> sockaddr_un? {
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let bytes = path.utf8CString
+    let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+    guard bytes.count <= maxLen else { return nil }
+    withUnsafeMutableBytes(of: &addr.sun_path) { ptr in
+        bytes.withUnsafeBytes { src in
+            ptr.copyMemory(from: src)
+        }
+    }
+    return addr
+}
+
+func readAllFromFD(_ fd: Int32) -> Data {
+    var data = Data()
+    var buf = [UInt8](repeating: 0, count: 65536)
+    while true {
+        let n = Darwin.read(fd, &buf, buf.count)
+        if n > 0 {
+            data.append(buf, count: n)
+        } else {
+            break
+        }
+    }
+    return data
+}
+
+func writeAllToFD(_ fd: Int32, data: Data) {
+    data.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        var sent = 0
+        while sent < data.count {
+            let n = Darwin.write(fd, base.advanced(by: sent), data.count - sent)
+            if n <= 0 { break }
+            sent += n
+        }
+    }
+}
+
+func sendToDaemon(args: [String]) -> DaemonResponse? {
+    let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return nil }
+    defer { Darwin.close(fd) }
+
+    guard var addr = makeUnixSockAddr(daemonSocketPath) else { return nil }
+    let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+    let rc = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saddr in
+            Darwin.connect(fd, saddr, addrLen)
+        }
+    }
+    guard rc == 0 else { return nil }
+
+    guard let reqData = try? JSONEncoder().encode(DaemonRequest(args: args)) else { return nil }
+    writeAllToFD(fd, data: reqData)
+    Darwin.shutdown(fd, SHUT_WR)
+
+    let respData = readAllFromFD(fd)
+    return try? JSONDecoder().decode(DaemonResponse.self, from: respData)
+}
+
+func runDaemon() async throws {
+    let fm = FileManager.default
+    try fm.createDirectory(atPath: daemonSocketDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    try? fm.removeItem(atPath: daemonSocketPath)
+
+    let serverFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+    guard serverFD >= 0 else {
+        throw CtlError.message("Failed to create Unix socket.")
+    }
+    defer {
+        Darwin.close(serverFD)
+        try? fm.removeItem(atPath: daemonSocketPath)
+    }
+
+    guard var addr = makeUnixSockAddr(daemonSocketPath) else {
+        throw CtlError.message("Socket path too long: \(daemonSocketPath)")
+    }
+    let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+    let bindRC = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saddr in
+            Darwin.bind(serverFD, saddr, addrLen)
+        }
+    }
+    guard bindRC == 0 else {
+        throw CtlError.message("Failed to bind socket at \(daemonSocketPath): errno=\(errno)")
+    }
+    Darwin.chmod(daemonSocketPath, 0o600)
+    guard Darwin.listen(serverFD, 16) == 0 else {
+        throw CtlError.message("Failed to listen on socket: errno=\(errno)")
+    }
+
+    WindowCache.shared.daemonStartedAt = CFAbsoluteTimeGetCurrent() * 1000
+
+    // Pre-warm window ID cache on startup if LINE is already running and permissions are granted.
+    if AXIsProcessTrusted() && CGPreflightScreenCaptureAccess(),
+       let layout = try? inspectLayout(requireTrusted: true) {
+        let pid = layout.app.processIdentifier
+        let title = stringAttr(layout.windowEl, kAXTitleAttribute) ?? "LINE"
+        if let scw = try? await findMainSCWindow(pid: pid, expectedTitle: title, expectedFrame: layout.windowFrame) {
+            WindowCache.shared.cachedPid = pid
+            WindowCache.shared.cachedWindowID = scw.windowID
+            WindowCache.shared.cachedSCWindow = scw
+            WindowCache.shared.cachedFilter = SCContentFilter(desktopIndependentWindow: scw)
+        }
+    }
+
+    fputs("line-ctl daemon listening on \(daemonSocketPath)\n", stderr)
+    fflush(stderr)
+
+    while true {
+        let clientFD = Darwin.accept(serverFD, nil, nil)
+        if clientFD < 0 {
+            if errno == EINTR { continue }
+            break
+        }
+        let reqData = readAllFromFD(clientFD)
+        guard let req = try? JSONDecoder().decode(DaemonRequest.self, from: reqData) else {
+            let resp = DaemonResponse(ok: false, stdout: "", stderr: encodeErrorJSON("Invalid daemon request"), exitCode: 1)
+            if let out = try? JSONEncoder().encode(resp) { writeAllToFD(clientFD, data: out) }
+            Darwin.close(clientFD)
+            continue
+        }
+
+        if req.args.first == "daemon-stop" {
+            let resp = DaemonResponse(ok: true, stdout: "{\"stopped\":true}", stderr: "", exitCode: 0)
+            if let out = try? JSONEncoder().encode(resp) { writeAllToFD(clientFD, data: out) }
+            Darwin.close(clientFD)
+            break
+        }
+
+        let resp: DaemonResponse
+        do {
+            let output = try await executeCommand(args: req.args, runningInDaemon: true)
+            resp = DaemonResponse(ok: true, stdout: output, stderr: "", exitCode: 0)
+        } catch {
+            resp = DaemonResponse(ok: false, stdout: "", stderr: encodeErrorJSON(error.localizedDescription), exitCode: 1)
+        }
+        if let out = try? JSONEncoder().encode(resp) { writeAllToFD(clientFD, data: out) }
+        Darwin.close(clientFD)
+    }
 }
 
 // MARK: - Main
@@ -908,183 +1411,42 @@ func usageText() -> String {
 @main
 struct LineCtl {
     static func main() async {
+        let args = Array(CommandLine.arguments.dropFirst())
+        guard let cmd = args.first else {
+            fputs("\(usageText())\n", stderr)
+            exit(1)
+        }
+
+        if cmd == "-h" || cmd == "--help" || cmd == "help" {
+            print(usageText())
+            return
+        }
+
+        // Route regular commands through the local Unix-socket daemon when running.
+        if cmd != "daemon" {
+            if let resp = sendToDaemon(args: args) {
+                if !resp.stdout.isEmpty { print(resp.stdout) }
+                if !resp.stderr.isEmpty { fputs("\(resp.stderr)\n", stderr) }
+                exit(resp.exitCode)
+            }
+            if cmd == "daemon-stop" {
+                print("{\"stopped\":false,\"note\":\"Daemon is not running\"}")
+                return
+            }
+        }
+
         await MainActor.run {
             let nsApp = NSApplication.shared
             nsApp.setActivationPolicy(.prohibited)
             _ = CGMainDisplayID()
         }
 
-        let args = Array(CommandLine.arguments.dropFirst())
-        guard let cmd = args.first else {
-            fputs("\(usageText())\n", stderr)
-            exit(1)
-        }
-        let rest = Array(args.dropFirst())
-
         do {
-            switch cmd {
-            case "status":
-                let trusted = AXIsProcessTrusted()
-                let screenOK = CGPreflightScreenCaptureAccess()
-                guard let app = findLineApp() else {
-                    printJSON(StatusOutput(
-                        accessibilityTrusted: trusted,
-                        screenRecordingGranted: screenOK,
-                        lineRunning: false,
-                        pid: nil,
-                        active: nil,
-                        windowFrame: nil,
-                        searchFieldFrame: nil,
-                        chatListFrame: nil,
-                        visibleRowCount: nil,
-                        splitterFrame: nil,
-                        rightPaneFrame: nil
-                    ))
-                    return
-                }
-                if !trusted {
-                    printJSON(StatusOutput(
-                        accessibilityTrusted: false,
-                        screenRecordingGranted: screenOK,
-                        lineRunning: true,
-                        pid: app.processIdentifier,
-                        active: app.isActive,
-                        windowFrame: nil,
-                        searchFieldFrame: nil,
-                        chatListFrame: nil,
-                        visibleRowCount: nil,
-                        splitterFrame: nil,
-                        rightPaneFrame: nil
-                    ))
-                    return
-                }
-                let layout = try inspectLayout(requireTrusted: true)
-                printJSON(StatusOutput(
-                    accessibilityTrusted: true,
-                    screenRecordingGranted: screenOK,
-                    lineRunning: true,
-                    pid: layout.app.processIdentifier,
-                    active: layout.app.isActive,
-                    windowFrame: RectDict(layout.windowFrame),
-                    searchFieldFrame: layout.searchFieldFrame.map(RectDict.init),
-                    chatListFrame: layout.chatListFrame.map(RectDict.init),
-                    visibleRowCount: layout.visibleRows.count,
-                    splitterFrame: layout.splitterFrame.map(RectDict.init),
-                    rightPaneFrame: layout.rightPaneFrame.map(RectDict.init)
-                ))
-
-            case "dump-ax":
-                let layout = try inspectLayout()
-                var budget = 200
-                dumpAxTree(layout.windowEl, depth: 0, maxDepth: 6, maxNodes: &budget)
-
-            case "list-chats":
-                let layout = try inspectLayout()
-                let chats = try await extractChatList(layout: layout)
-                printJSON(ListChatsOutput(count: chats.count, chats: chats))
-
-            case "read-chat":
-                let layout = try inspectLayout()
-                let state = try await readChatState(layout: layout)
-                printJSON(state)
-
-            case "open-chat":
-                var index: Int?
-                var queryParts: [String] = []
-                var i = 0
-                while i < rest.count {
-                    if rest[i] == "--index" {
-                        guard i + 1 < rest.count, let parsed = Int(rest[i + 1]) else {
-                            throw CtlError.message("--index requires an integer value.")
-                        }
-                        index = parsed
-                        i += 2
-                    } else {
-                        queryParts.append(rest[i])
-                        i += 1
-                    }
-                }
-                let query = queryParts.isEmpty ? nil : queryParts.joined(separator: " ")
-                let out = try await openChat(query: query, index: index)
-                printJSON(out)
-
-            case "send-message":
-                var toChat: String?
-                var expectTitle: String?
-                var dryRun = false
-                var textParts: [String] = []
-                var i = 0
-                while i < rest.count {
-                    switch rest[i] {
-                    case "--to":
-                        guard i + 1 < rest.count else { throw CtlError.message("--to requires a value.") }
-                        toChat = rest[i + 1]
-                        i += 2
-                    case "--expect-title":
-                        guard i + 1 < rest.count else { throw CtlError.message("--expect-title requires a value.") }
-                        expectTitle = rest[i + 1]
-                        i += 2
-                    case "--dry-run":
-                        dryRun = true
-                        i += 1
-                    default:
-                        textParts.append(rest[i])
-                        i += 1
-                    }
-                }
-                let text = textParts.joined(separator: " ")
-                guard !text.isEmpty else {
-                    throw CtlError.message("send-message requires message text.")
-                }
-                let out = try await sendMessage(text: text, toChat: toChat, expectTitle: expectTitle, dryRun: dryRun)
-                printJSON(out)
-
-            case "scroll":
-                guard rest.count >= 2 else {
-                    throw CtlError.message("Usage: line-ctl scroll <list|chat> <up|down> [--amount N]")
-                }
-                let target = rest[0]
-                let direction = rest[1]
-                var amount = 6
-                var i = 2
-                while i < rest.count {
-                    if rest[i] == "--amount" {
-                        guard i + 1 < rest.count, let parsed = Int(rest[i + 1]), parsed > 0 else {
-                            throw CtlError.message("--amount requires a positive integer.")
-                        }
-                        amount = parsed
-                        i += 2
-                    } else {
-                        throw CtlError.message("Unknown option for scroll: \(rest[i])")
-                    }
-                }
-                let layout = try inspectLayout()
-                let rect: CGRect
-                switch target {
-                case "list":
-                    guard let r = layout.chatListFrame else { throw CtlError.message("Chat list frame not found.") }
-                    rect = r
-                case "chat":
-                    guard let r = layout.rightPaneFrame else { throw CtlError.message("Right pane frame not found.") }
-                    rect = r
-                default:
-                    throw CtlError.message("Scroll target must be 'list' or 'chat'.")
-                }
-                let sign: Int32
-                switch direction {
-                case "up": sign = 1
-                case "down": sign = -1
-                default: throw CtlError.message("Scroll direction must be 'up' or 'down'.")
-                }
-                activateLine(layout.app)
-                scrollWheel(at: CGPoint(x: rect.midX, y: rect.midY), deltaY: sign * Int32(amount))
-                printJSON(ScrollOutput(scrolled: true, target: target, direction: direction, amount: amount))
-
-            case "-h", "--help", "help":
-                print(usageText())
-
-            default:
-                throw CtlError.message("Unknown subcommand '\(cmd)'.\n\(usageText())")
+            if cmd == "daemon" {
+                try await runDaemon()
+            } else {
+                let output = try await executeCommand(args: args, runningInDaemon: false)
+                print(output)
             }
         } catch {
             fail(error.localizedDescription)
