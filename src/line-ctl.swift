@@ -537,8 +537,8 @@ func captureLineWindow(layout: LineLayout, restoreFocus: Bool = true) async thro
         previousApp = NSWorkspace.shared.frontmostApplication
         layout.app.activate()
         var lastStable: CGRect? = nil
-        for _ in 0..<20 {
-            sleepMs(60)
+        for _ in 0..<30 {
+            sleepMs(35)
             if let live = cache.liveBounds(for: scWindow.windowID) {
                 captureFrame = live
                 if !isShrunk(live, relativeTo: layout.windowFrame) {
@@ -677,8 +677,16 @@ func sleepMs(_ ms: Int) {
 }
 
 func activateLine(_ app: NSRunningApplication) {
+    if NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier {
+        return
+    }
     app.activate()
-    sleepMs(200)
+    for _ in 0..<10 {
+        sleepMs(15)
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier {
+            return
+        }
+    }
 }
 
 func click(at point: CGPoint) {
@@ -686,11 +694,11 @@ func click(at point: CGPoint) {
     if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
         move.post(tap: .cghidEventTap)
     }
-    sleepMs(25)
+    sleepMs(10)
     if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left) {
         down.post(tap: .cghidEventTap)
     }
-    sleepMs(30)
+    sleepMs(15)
     if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) {
         up.post(tap: .cghidEventTap)
     }
@@ -702,7 +710,7 @@ func pressKey(keyCode: CGKeyCode, flags: CGEventFlags = []) {
         down.flags = flags
         down.post(tap: .cghidEventTap)
     }
-    sleepMs(20)
+    sleepMs(10)
     if let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) {
         up.flags = flags
         up.post(tap: .cghidEventTap)
@@ -715,11 +723,11 @@ func pasteText(_ text: String) {
 
     pb.clearContents()
     pb.setString(text, forType: .string)
-    sleepMs(40)
+    sleepMs(15)
 
     // Cmd+V (keyCode 9 = 'v')
     pressKey(keyCode: 9, flags: .maskCommand)
-    sleepMs(180)
+    sleepMs(80)
 
     if let prev = previous {
         pb.clearContents()
@@ -871,7 +879,7 @@ func openChat(query: String?, index: Int?) async throws -> OpenChatOutput {
         }
         let rf = layout.visibleRows[idx].frame
         click(at: CGPoint(x: rf.midX, y: rf.midY))
-        sleepMs(300)
+        sleepMs(180)
         let updated = try inspectLayout()
         let title = try await readRightPaneHeader(layout: updated, restoreFocus: false)
         return OpenChatOutput(opened: true, method: "index", index: idx, query: nil, chatTitle: title)
@@ -885,7 +893,7 @@ func openChat(query: String?, index: Int?) async throws -> OpenChatOutput {
     let currentRows = try await extractChatList(layout: layout, restoreFocus: false)
     if let hit = currentRows.first(where: { matchesQuery($0, q) }) {
         click(at: CGPoint(x: hit.center.x, y: hit.center.y))
-        sleepMs(300)
+        sleepMs(180)
         let updated = try inspectLayout()
         let title = try await readRightPaneHeader(layout: updated, restoreFocus: false)
         return OpenChatOutput(opened: true, method: "visible-row", index: hit.index, query: q, chatTitle: title)
@@ -896,14 +904,14 @@ func openChat(query: String?, index: Int?) async throws -> OpenChatOutput {
         throw CtlError.message("Search field (AXTextField) not found in LINE window.")
     }
     click(at: CGPoint(x: searchFrame.midX, y: searchFrame.midY))
-    sleepMs(120)
+    sleepMs(50)
     // Select all (Cmd+A = keyCode 0) + Backspace (keyCode 51)
     pressKey(keyCode: 0, flags: .maskCommand)
-    sleepMs(60)
+    sleepMs(25)
     pressKey(keyCode: 51)
-    sleepMs(80)
+    sleepMs(30)
     pasteText(q)
-    sleepMs(700)
+    sleepMs(450)
 
     let afterSearchLayout = try inspectLayout()
     let (searchImg, searchScFrame, freshLayout) = try await captureLineWindow(layout: afterSearchLayout, restoreFocus: false)
@@ -936,7 +944,7 @@ func openChat(query: String?, index: Int?) async throws -> OpenChatOutput {
         }
         if let match = searchedRows.first(where: { matchesQuery($0, q) }) {
             click(at: CGPoint(x: match.center.x, y: match.center.y))
-            sleepMs(350)
+            sleepMs(200)
             let finalLayout = try inspectLayout()
             let title = try await readRightPaneHeader(layout: finalLayout, restoreFocus: false)
             return OpenChatOutput(opened: true, method: "search-row", index: match.index, query: q, chatTitle: title)
@@ -961,7 +969,7 @@ func openChat(query: String?, index: Int?) async throws -> OpenChatOutput {
         throw CtlError.message("No chat matching '\(q)' found in search results.")
     }
     click(at: CGPoint(x: matchItem.x + matchItem.w / 2.0, y: matchItem.y + matchItem.h / 2.0))
-    sleepMs(350)
+    sleepMs(200)
 
     let finalLayout = try inspectLayout()
     let title = try await readRightPaneHeader(layout: finalLayout, restoreFocus: false)
@@ -989,27 +997,35 @@ func sendMessage(text: String, toChat: String?, expectTitle: String?, dryRun: Bo
 
     activateLine(layout.app)
 
-    // Prefer an exposed AXTextArea or AXTextField inside the right pane if LINE ever exposes one.
-    let candidates = findElementsByRole(root: layout.windowEl, roles: ["AXTextArea", "AXTextField"], maxDepth: 8)
-    let composerElFrame = candidates.compactMap { (_, _, frame) -> CGRect? in
-        guard let f = frame else { return nil }
-        if f.midX >= pane.minX && f.midX <= pane.maxX && f.midY >= pane.minY + pane.height * 0.6 {
-            return f
-        }
-        return nil
-    }.first
-
+    // Reuse AX composerFrame directly; only walk the full AX tree if missing.
     let inputPoint: CGPoint
-    if let cf = composerElFrame {
+    if let cf = layout.composerFrame {
         inputPoint = CGPoint(x: cf.midX, y: cf.midY)
     } else {
-        inputPoint = CGPoint(x: pane.minX + 120, y: pane.maxY - 55)
+        let activeLayout = (try? inspectLayout()) ?? layout
+        if let cf = activeLayout.composerFrame {
+            inputPoint = CGPoint(x: cf.midX, y: cf.midY)
+        } else {
+            let candidates = findElementsByRole(root: activeLayout.windowEl, roles: ["AXTextArea", "AXTextField"], maxDepth: 8)
+            let composerElFrame = candidates.compactMap { (_, _, frame) -> CGRect? in
+                guard let f = frame else { return nil }
+                if f.midX >= pane.minX && f.midX <= pane.maxX && f.midY >= pane.minY + pane.height * 0.6 {
+                    return f
+                }
+                return nil
+            }.first
+            if let cf = composerElFrame {
+                inputPoint = CGPoint(x: cf.midX, y: cf.midY)
+            } else {
+                inputPoint = CGPoint(x: pane.minX + 120, y: pane.maxY - 55)
+            }
+        }
     }
 
     click(at: inputPoint)
-    sleepMs(100)
+    sleepMs(35)
     pasteText(text)
-    sleepMs(120)
+    sleepMs(20)
 
     if dryRun {
         return SendMessageOutput(dryRun: true, sent: false, verifiedTitle: currentTitle, text: text)
@@ -1017,7 +1033,7 @@ func sendMessage(text: String, toChat: String?, expectTitle: String?, dryRun: Bo
 
     // Return key (keyCode 36)
     pressKey(keyCode: 36)
-    sleepMs(250)
+    sleepMs(40)
     return SendMessageOutput(dryRun: false, sent: true, verifiedTitle: currentTitle, text: text)
 }
 
