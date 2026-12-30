@@ -45,6 +45,27 @@ Running `./line-ctl daemon` starts a persistent local process listening only on 
 - Regular CLI commands automatically detect and route through the running daemon, falling back to direct execution if it isn't running.
 - `read-chat` uses a single Vision OCR pass over the right pane and partitions header/messages/composer by vertical position.
 
+## Auto-Start at Login (macOS LaunchAgent)
+
+To keep the daemon running automatically after restarting your Mac:
+
+```bash
+./install-launchagent.sh
+```
+
+This generates `~/Library/LaunchAgents/com.line-mac-ctl.daemon.plist`, validates it with `plutil -lint`, and loads it into your GUI login session (`Aqua`) with `RunAtLoad` and `KeepAlive`. Logs go to `~/.cache/line-mac-ctl/daemon.log` and `daemon.err.log`.
+
+> **Permissions note:** When running standalone under `launchd`, macOS TCC does **not** inherit permissions from your terminal or editor. Grant **Accessibility** and **Screen & System Audio Recording** directly to the compiled `line-ctl` binary once, then restart the agent:
+> ```bash
+> launchctl kickstart -k "gui/$(id -u)/com.line-mac-ctl.daemon"
+> ```
+
+To disable and remove the LaunchAgent:
+
+```bash
+./uninstall-launchagent.sh
+```
+
 ## Safety Notes
 
 - `send-message` checks the right-pane header via OCR against `--expect-title` (or `--to`) before pasting or pressing Return, aborting if they don't match.
